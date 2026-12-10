@@ -1,12 +1,16 @@
 <Project Sdk="WixToolset.Sdk/7.0.1">
+  <!-- Builds CD-Ripper-Setup.msi from the published app folder. -->
   <PropertyGroup>
     <OutputName>CD-Ripper-Setup</OutputName>
     <InstallerPlatform>x64</InstallerPlatform>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-    <AppPublishDir Condition="'$(AppPublishDir)' == ''">$(MSBuildThisFileDirectory)..\artifacts\app\</AppPublishDir>
-    <AppPublishDir>$([MSBuild]::EnsureTrailingSlash('$([System.IO.Path]::GetFullPath('$(AppPublishDir)'))'))</AppPublishDir>
     <ProductVersion Condition="'$(ProductVersion)' == ''">2.1.0</ProductVersion>
-    <DefineConstants>AppPublishDir=$(AppPublishDir);ProductVersion=$(ProductVersion)</DefineConstants>
+    <!-- AppPublishDir may be passed on the command line; global properties cannot be reassigned here, so the normalised path uses its own name. -->
+    <AppPublishDirInput>$(AppPublishDir)</AppPublishDirInput>
+    <AppPublishDirInput Condition="'$(AppPublishDirInput)' == ''">$(MSBuildThisFileDirectory)..\artifacts\app\</AppPublishDirInput>
+    <AppDirFull>$([MSBuild]::EnsureTrailingSlash('$([System.IO.Path]::GetFullPath('$(AppPublishDirInput)'))'))</AppDirFull>
+    <DefineConstants>AppPublishDir=$(AppDirFull);ProductVersion=$(ProductVersion)</DefineConstants>
+    <!-- Self-contained app: thousands of runtime files; skip the slow ICE validation of every one. -->
     <SuppressValidation>true</SuppressValidation>
   </PropertyGroup>
   <ItemGroup>
