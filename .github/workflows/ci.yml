@@ -17,6 +17,9 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -50,6 +53,26 @@ jobs:
             $p = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart', '/L*v', "`"$uninstallLog`"") -Wait -PassThru
             if ($p.ExitCode -notin @(0,3010)) { throw "MSI uninstall failed: $($p.ExitCode)" }
           }
+      - name: Report failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          $fence = [string]::new([char]96, 3)
+          $errors = @()
+          $tail = @()
+          if (Test-Path build.log) {
+            $errors = Get-Content build.log | Where-Object { $_ -match '(error|FAIL|BUILD FAILED|Unhandled|Exception|WIX[0-9]|MSB[0-9])' } | Select-Object -Unique -First 30
+            $tail = Get-Content build.log -Tail 25
+          }
+          if ($errors.Count -eq 0) { $errors = @('No error lines captured; the failure was probably in the MSI smoke test or an earlier step.') }
+          $body = "### CI failure (run $env:RUN_ID)`n`nError lines:`n$fence`n" + ($errors -join "`n") + "`n$fence`n`nLast log lines:`n$fence`n" + ($tail -join "`n") + "`n$fence"
+          Set-Content -Path ci-comment.md -Value $body
+          gh pr comment $env:PR_NUMBER --body-file ci-comment.md
       - name: Upload diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
