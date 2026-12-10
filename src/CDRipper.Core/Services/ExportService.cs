@@ -17,6 +17,29 @@ public sealed class ExportService
         return await Task.Run(() => Copy(albumFolder, album, root, progress, ct), ct);
     }
 
+    /// <summary>
+    /// Copies music files straight from a data disc (such as an MP3 disc) into the library, keeping their folders.
+    /// When no library destination is set, the files go to the local music folder instead.
+    /// </summary>
+    public async Task<string> ExportFilesAsync(IReadOnlyList<DataDiscFile> files, AlbumMetadata album, AppSettings settings, IProgress<RipProgress>? progress, CancellationToken ct)
+    {
+        if (files.Count == 0) throw new InvalidOperationException("There are no songs to copy.");
+        string root;
+        if (settings.DestinationKind == DestinationKinds.None)
+        {
+            if (string.IsNullOrWhiteSpace(settings.LocalStagingFolder))
+                throw new InvalidOperationException("Choose a folder for your music in Settings.");
+            root = settings.LocalStagingFolder.Trim();
+            Directory.CreateDirectory(root);
+        }
+        else
+        {
+            root = await EnsureAvailableAsync(settings, ct);
+        }
+        var list = files.Select(f => (Source: f.FullPath, Relative: f.RelativePath)).ToList();
+        return await Task.Run(() => CopyFiles(list, album, root, progress, ct), ct);
+    }
+
     public async Task<string> EnsureAvailableAsync(AppSettings settings, CancellationToken ct)
     {
         var root = ResolveRoot(settings);
@@ -70,23 +93,29 @@ public sealed class ExportService
 
     internal static string Copy(string albumFolder, AlbumMetadata album, string root, IProgress<RipProgress>? progress, CancellationToken ct)
     {
+        var files = Directory.EnumerateFiles(albumFolder, "*", SearchOption.AllDirectories)
+            .Where(f => !Path.GetRelativePath(albumFolder, f).Split(Path.DirectorySeparatorChar).Any(p => p.StartsWith('.')))
+            .Select(f => (Source: f, Relative: Path.GetRelativePath(albumFolder, f)))
+            .ToList();
+        return CopyFiles(files, album, root, progress, ct);
+    }
+
+    internal static string CopyFiles(IReadOnlyList<(string Source, string Relative)> files, AlbumMetadata album, string root, IProgress<RipProgress>? progress, CancellationToken ct)
+    {
         var artistDir = Path.Combine(root, PathSafety.Segment(album.Artist, "Unknown Artist"));
         Directory.CreateDirectory(artistDir);
         var albumName = PathSafety.Segment(album.Album, "Unknown Album");
         var temp = Path.Combine(artistDir, $".partial-{Guid.NewGuid().ToString("N")[..8]}-{albumName}");
-        var files = Directory.EnumerateFiles(albumFolder, "*", SearchOption.AllDirectories)
-            .Where(f => !Path.GetRelativePath(albumFolder, f).Split(Path.DirectorySeparatorChar).Any(p => p.StartsWith('.')))
-            .ToList();
         try
         {
             Directory.CreateDirectory(temp);
             for (var i = 0; i < files.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                var relative = Path.GetRelativePath(albumFolder, files[i]);
+                var relative = files[i].Relative;
                 var target = Path.Combine(temp, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                CopyVerified(files[i], target);
+                CopyVerified(files[i].Source, target);
                 progress?.Report(new RipProgress(i + 1, files.Count, 100, $"Copied {relative}"));
             }
 
