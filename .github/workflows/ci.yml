@@ -44,6 +44,8 @@ jobs:
           try {
             $app = Join-Path ${env:ProgramFiles} 'CD Ripper\CDRipper.exe'
             if (-not (Test-Path $app)) { throw "Installed application missing: $app" }
+            $flac = Join-Path ${env:ProgramFiles} 'CD Ripper\tools\flac.exe'
+            if (-not (Test-Path $flac)) { throw "Bundled FLAC encoder missing: $flac" }
           } finally {
             $p = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart', '/L*v', "`"$uninstallLog`"") -Wait -PassThru
             if ($p.ExitCode -notin @(0,3010)) { throw "MSI uninstall failed: $($p.ExitCode)" }
@@ -66,3 +68,35 @@ jobs:
           path: artifacts/CD-Ripper-Setup.exe
           if-no-files-found: error
           retention-days: 30
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: CD-Ripper-EXE
+          path: dist
+      - name: Publish a GitHub Release for this version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(grep -oP '(?<=<Version>)[0-9]+\.[0-9]+\.[0-9]+(?=</Version>)' Directory.Build.props)
+          [ -n "$version" ] || { echo 'Could not read Version from Directory.Build.props'; exit 1; }
+          tag="v$version"
+          test -s dist/CD-Ripper-Setup.exe
+          (cd dist && sha256sum CD-Ripper-Setup.exe > SHA256SUMS.txt)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists. Increase Version in Directory.Build.props to publish a new release."
+            exit 0
+          fi
+          gh release create "$tag" dist/CD-Ripper-Setup.exe dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "CD Ripper $tag" --generate-notes

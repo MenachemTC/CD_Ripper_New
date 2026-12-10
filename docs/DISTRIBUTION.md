@@ -1,18 +1,20 @@
-# Distribution and release verification
+# Distribution and release process
 
-The GitHub Actions CI workflow builds `CD-Ripper-Setup.exe` using `Build-Distributable.ps1`. The EXE is a WiX bootstrapper that embeds the MSI and self-contained application. It is an installer, not a portable single-process executable.
+CI builds `CD-Ripper-Setup.exe` with `Build-Distributable.ps1`. The EXE is a WiX bundle that embeds an MSI containing the self-contained app and the FLAC encoder. It is an installer, not a portable single-process program.
 
-## Before releasing
+## How releases are published
 
-1. Confirm the Windows CI job succeeds and the EXE artifact exists.
-2. Match `Directory.Build.props` `Version` to the release tag, e.g. `2.1.0` and `v2.1.0`. The release workflow rejects mismatches.
-3. Download the artifact and test it on a clean Windows 10/11 x64 VM with no .NET SDK installed.
-4. Install the EXE and verify the Start menu shortcut opens the app.
-5. Verify the FLAC encoder is present in the installed `tools` folder; rip a test audio CD and confirm the resulting file plays.
-6. Install a newer version over the previous version, confirm settings persist, then uninstall and confirm the application files are removed.
-7. Verify the app detects the published GitHub Release and presents the correct installer URL.
-8. Sign the final EXE using a trusted code-signing certificate before distributing publicly. Without signing, Windows SmartScreen may warn users. Signing credentials must be provisioned securely in CI and must not be committed to the repository.
+1. Every push and pull request to `main` builds the app, runs the self-tests, builds the MSI and EXE, and smoke-tests an MSI install and uninstall on a Windows runner.
+2. When a push to `main` succeeds, the publish job reads `Version` from `Directory.Build.props` and creates a GitHub Release tagged `v<Version>` containing `CD-Ripper-Setup.exe` and `SHA256SUMS.txt`.
+3. If that release already exists nothing is overwritten. Increase `Version` in `Directory.Build.props` to publish a new release.
 
-## Limitations
+The in-app update checker reads the latest GitHub Release and offers the installer download when its version is newer than the installed version. It does not install updates automatically.
 
-The update checker currently displays the latest installer URL; it does not silently download or install an update. Clean-machine installation and upgrade tests require a Windows test machine or VM and have not been automated. Do not mark a release as tested until these steps have passed.
+## Before sharing widely
+
+- Test the EXE on a clean Windows 10/11 x64 machine and rip a real disc.
+- Sign the EXE with a code-signing certificate. Unsigned installers trigger Windows SmartScreen warnings.
+
+## Editing XML or installer files through automation
+
+Repository tooling can rewrite literal web addresses inside files it writes, which corrupted XML in the past. The WiX sources therefore encode their namespace as numeric character references and `Build-Distributable.ps1` rebuilds the namespace at build time. Keep literal web addresses out of automated edits to those files.

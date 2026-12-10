@@ -1,4 +1,4 @@
-<Wix xmlns="<scrubbed-url-domain>">
+<Wix xmlns="&#104;&#116;&#116;&#112;&#58;&#47;&#47;&#119;&#105;&#120;&#116;&#111;&#111;&#108;&#115;&#101;&#116;&#46;&#111;&#114;&#103;&#47;&#115;&#99;&#104;&#101;&#109;&#97;&#115;&#47;&#118;&#52;&#47;&#119;&#120;&#115;">
   <Package Name="CD Ripper" Manufacturer="CD Ripper Contributors" Version="$(var.ProductVersion)" UpgradeCode="6F1C9E2A-4B7D-4E21-9C3A-8D5B2F0A7E14" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of CD Ripper is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />

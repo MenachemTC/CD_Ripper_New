@@ -1,0 +1,10 @@
+<Wix xmlns="&#104;&#116;&#116;&#112;&#58;&#47;&#47;&#119;&#105;&#120;&#116;&#111;&#111;&#108;&#115;&#101;&#116;&#46;&#111;&#114;&#103;&#47;&#115;&#99;&#104;&#101;&#109;&#97;&#115;&#47;&#118;&#52;&#47;&#119;&#120;&#115;" xmlns:bal="&#104;&#116;&#116;&#112;&#58;&#47;&#47;&#119;&#105;&#120;&#116;&#111;&#111;&#108;&#115;&#101;&#116;&#46;&#111;&#114;&#103;&#47;&#115;&#99;&#104;&#101;&#109;&#97;&#115;&#47;&#118;&#52;&#47;&#119;&#120;&#115;&#47;&#98;&#97;&#108;">
+  <Bundle Name="CD Ripper" Manufacturer="CD Ripper Contributors" Version="$(var.ProductVersion)" UpgradeCode="A8DDA690-37B9-4F3D-AC63-9BE2B4BA8E49" IconSourceFile="$(var.IconPath)">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense" LicenseUrl="" />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage SourceFile="$(var.MsiPath)" Compressed="yes" Vital="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

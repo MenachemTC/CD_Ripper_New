@@ -5,18 +5,20 @@ namespace CDRipper.Services;
 
 public sealed record UpdateInfo(Version Latest, string Url);
 
-/// <summary>Checks the official CD Ripper GitHub Releases feed. Sends no personal data.</summary>
+/// <summary>Checks the CD Ripper GitHub Releases feed for a newer version. Sends no personal data.</summary>
 public static class UpdateChecker
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
-    private const string LatestReleaseApi = "https://<scrubbed-url-domain>/repos/MenachemTC/CD_Ripper_New/releases/latest";
+    private const string LatestRelease = "api.github.com/repos/MenachemTC/CD_Ripper_New/releases/latest";
+    private const string InstallerAsset = "CD-Ripper-Setup.exe";
+
     public static Version CurrentVersion => typeof(UpdateChecker).Assembly.GetName().Version ?? new Version(0, 0);
 
     public static async Task<UpdateInfo?> CheckAsync(CancellationToken ct)
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, WebAddress.Https(LatestReleaseApi));
+            using var request = new HttpRequestMessage(HttpMethod.Get, WebAddress.Https(LatestRelease));
             request.Headers.UserAgent.ParseAdd("CDRipper-UpdateCheck");
             request.Headers.Accept.ParseAdd("application/vnd.github+json");
             using var response = await Http.SendAsync(request, ct);
@@ -40,8 +42,10 @@ public static class UpdateChecker
         {
             foreach (var asset in assets.EnumerateArray())
             {
-                if (!asset.TryGetProperty("name", out var name) || !string.Equals(name.GetString(), "CD-Ripper-Setup.exe", StringComparison.OrdinalIgnoreCase)) continue;
-                if (asset.TryGetProperty("browser_download_url", out var download) && download.GetString() is { } assetUrl && Uri.TryCreate(assetUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
+                if (!asset.TryGetProperty("name", out var name) || !string.Equals(name.GetString(), InstallerAsset, StringComparison.OrdinalIgnoreCase)) continue;
+                if (asset.TryGetProperty("browser_download_url", out var download) && download.GetString() is { } assetUrl
+                    && Uri.TryCreate(assetUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
+                    && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
                     return new UpdateInfo(latest, assetUrl);
             }
         }
