@@ -16,11 +16,13 @@ public sealed class MainViewModel : ObservableBase
     private readonly MusicBrainzService _musicBrainz = new();
     private readonly CdDriveService _drives = new();
     private readonly RipPipeline _pipeline = new();
+    private readonly ExportService _export = new();
     private readonly List<string> _photos = [];
     private AlbumMetadata? _aiMetadata;
     private AlbumMetadata? _officialMetadata;
     private AlbumMetadata _current = new();
     private DiscInfo? _disc;
+    private DataDiscContents? _dataDisc;
     private CancellationTokenSource? _operation;
     private ImageSource? _coverImage;
     private Brush _heroBrush = new SolidColorBrush(Colors.Transparent);
@@ -50,7 +52,8 @@ public sealed class MainViewModel : ObservableBase
     public string Label { get => _label; set { if (SetProperty(ref _label, value ?? "")) RaiseHero(); } }
     public string CatalogNumber { get => _catalogNumber; set => SetProperty(ref _catalogNumber, value ?? ""); }
     public string Barcode { get => _barcode; set => SetProperty(ref _barcode, value ?? ""); }
-    public string HeroEyebrow => _disc is null ? "NO DISC" : $"DISC IN {_disc.DriveLetter}" + (_disc.HasHiddenTrack ? "  ·  HIDDEN TRACK FOUND" : "");
+    public string HeroEyebrow => _dataDisc is { } music ? $"MUSIC DISC IN {music.Root[..2]}"
+        : _disc is null ? "NO DISC" : $"DISC IN {_disc.DriveLetter}" + (_disc.HasHiddenTrack ? "  ·  HIDDEN TRACK FOUND" : "");
     public string HeroTitle => string.IsNullOrWhiteSpace(Album) ? "Ready to rip" : Album;
     public string HeroSubtitle => string.IsNullOrWhiteSpace(Artist) ? "Add a cover photo, then insert the disc" : Artist;
     public string HeroDetails
@@ -60,8 +63,9 @@ public sealed class MainViewModel : ObservableBase
             var parts = new List<string>();
             if (Date.Length >= 4) parts.Add(Date[..4]);
             if (!string.IsNullOrWhiteSpace(Label)) parts.Add(Label);
-            if (Tracks.Count > 0) parts.Add($"{Tracks.Count} tracks");
+            if (Tracks.Count > 0) parts.Add(_dataDisc is null ? $"{Tracks.Count} tracks" : $"{Tracks.Count} songs");
             if (_disc is not null) parts.Add($"{(int)_disc.TotalDuration.TotalMinutes} min");
+            if (_dataDisc is not null) parts.Add(FormatSize(_dataDisc.TotalBytes));
             return string.Join("  ·  ", parts);
         }
     }
@@ -184,15 +188,28 @@ public sealed class MainViewModel : ObservableBase
         Drives.Clear();
         foreach (var drive in _drives.GetDrives()) Drives.Add(drive);
         SelectedDrive = previous is not null && Drives.Contains(previous) ? previous : Drives.FirstOrDefault();
-        DiscStatus = Drives.Count == 0 ? "No optical drive found. Connect one and select Refresh." : "Insert the audio CD, then select Read disc.";
+        DiscStatus = Drives.Count == 0 ? "No optical drive found. Connect one and select Refresh." : "Insert an audio CD or an MP3 disc, then select Read disc.";
     }
-    public Task ReadDiscAsync() => RunAsync(ReadDiscCoreAsync, "Could not read or match the disc",
-        () => DiscStatus = "Disc read stopped. Check the disc and drive, then try again.");
+    public Task ReadDiscAsync() => RunAsync(ReadDiscCoreAsync, "Could not read the disc",
+        () => DiscStatus = "Disc read stopped. Check the disc and drive, then try again.", ReadFailed);
+    private void ReadFailed(string message) => DiscStatus = $"Could not read the disc: {message}";
     private async Task ReadDiscCoreAsync(CancellationToken ct)
     {
         if (SelectedDrive is not string drive) throw new InvalidOperationException("Connect an optical drive and select Refresh.");
+        _disc = null;
+        _dataDisc = null;
+        OnPropertyChanged(nameof(HeroEyebrow));
         DiscStatus = "Reading the table of contents…";
-        _disc = await Task.Run(() => _drives.ReadDisc(drive), ct);
+        try
+        {
+            _disc = await Task.Run(() => _drives.ReadDisc(drive), ct);
+        }
+        catch (InvalidDataException ex) when (DataDiscService.IsDataDiscError(ex))
+        {
+            // Not an audio CD. If it holds music files (an MP3 disc), they are simply copied.
+            await ReadMusicFilesAsync(drive, ct);
+            return;
+        }
         var model = string.IsNullOrWhiteSpace(_disc.DriveModel) ? "" : $" in {_disc.DriveModel}";
         DiscStatus = $"{_disc.Tracks.Count} audio tracks, {(int)_disc.TotalDuration.TotalMinutes} min{model}. Looking up the release on MusicBrainz…";
         WarnIfOffsetIsForAnotherDrive();
@@ -219,6 +236,31 @@ public sealed class MainViewModel : ObservableBase
                           (Settings.RipHiddenTrack ? "; it will be saved as track 00." : " (turned off in Settings).");
         ApplyMergedMetadata();
         OnPropertyChanged(nameof(HeroEyebrow));
+    }
+    /// <summary>Handles a disc that is not an audio CD: lists its music files so they can be copied as they are.</summary>
+    private async Task ReadMusicFilesAsync(string drive, CancellationToken ct)
+    {
+        DiscStatus = "This is not an audio CD. Looking for music files on the disc…";
+        var found = await Task.Run(() => DataDiscService.Scan(drive, ct), ct)
+            ?? throw new InvalidOperationException("This disc has no music files that CD Ripper can copy. It looks for MP3, M4A, WMA, FLAC, WAV and OGG files.");
+        _dataDisc = found;
+        _officialMetadata = null;
+        _current = new AlbumMetadata();
+        Artist = "MP3 Discs";
+        Album = string.IsNullOrWhiteSpace(found.Label) ? "MP3 Disc" : found.Label;
+        Date = "";
+        Label = "";
+        CatalogNumber = "";
+        Barcode = "";
+        SourceSummary = "";
+        Tracks.Clear();
+        for (var i = 0; i < found.Files.Count; i++)
+            Tracks.Add(new TrackMetadata { Number = i + 1, Title = Path.GetFileNameWithoutExtension(found.Files[i].RelativePath) });
+        var songs = found.Files.Count == 1 ? "1 song" : $"{found.Files.Count} songs";
+        DiscStatus = $"This is a music disc with {songs} ({FormatSize(found.TotalBytes)}). Select Start rip to copy them to your music library as they are.";
+        RaiseHero();
+        OnPropertyChanged(nameof(HeroEyebrow));
+        if (Step < 2) Step = 2;
     }
     private void WarnIfOffsetIsForAnotherDrive()
     {
@@ -286,8 +328,8 @@ public sealed class MainViewModel : ObservableBase
             RipStatus = $"{_batchCount} disc{(_batchCount == 1 ? "" : "s")} done. Insert the next disc (Cancel to stop).";
             var waited = await RunAsync(ct => _drives.WaitForNewDiscAsync(drive, ct), "Batch mode stopped", () => RipStatus = "Batch mode stopped.");
             if (!waited) return;
-            if (!await RunAsync(ReadDiscCoreAsync, "Could not read or match the disc", () => DiscStatus = "Disc read stopped.")) return;
-            if (_officialMetadata is null || Tracks.Count != _disc?.Tracks.Count)
+            if (!await RunAsync(ReadDiscCoreAsync, "Could not read the disc", () => DiscStatus = "Disc read stopped.", ReadFailed)) return;
+            if (_dataDisc is null && (_officialMetadata is null || Tracks.Count != _disc?.Tracks.Count))
             {
                 RipStatus = "Review needed: This disc was not found on MusicBrainz. Add a cover photo or type the details, then select Start rip to continue the batch.";
                 Notify?.Invoke("Review needed", RipStatus, InfoBarSeverity.Warning);
@@ -299,6 +341,7 @@ public sealed class MainViewModel : ObservableBase
     private async Task<bool> RipOnceAsync()
     {
         if (!IsIdle) return false;
+        if (_dataDisc is { } musicDisc) return await CopyMusicFilesAsync(musicDisc);
         AlbumMetadata album;
         try
         {
@@ -337,7 +380,30 @@ public sealed class MainViewModel : ObservableBase
             var severity = result.Stats.TotalSuspectSectors > 0 || (result.AccurateRip is { DiscFound: true } ar && ar.Tracks.Any(t => !t.Matched))
                 ? InfoBarSeverity.Warning : InfoBarSeverity.Success;
             Notify?.Invoke($"Rip complete: {album.Album}", $"{result.Summary} Saved to {where}.", severity);
-        }, "The rip did not complete", () => RipStatus = "Stopped. Temporary files are cleaned up the next time the app starts.", showRipError: true);
+        }, "The rip did not complete", () => RipStatus = "Stopped. Temporary files are cleaned up the next time the app starts.",
+            message => RipStatus = $"Rip failed: {message} Check the drive, disc and ripping settings, then try again.");
+    }
+    /// <summary>Copies the music files of an MP3 (data) disc to the library exactly as they are, with no encoding.</summary>
+    private async Task<bool> CopyMusicFilesAsync(DataDiscContents disc)
+    {
+        var album = new AlbumMetadata { Artist = Or(Artist.Trim(), "MP3 Discs"), Album = Or(Album.Trim(), "MP3 Disc") };
+        Progress = 0;
+        RipStatus = "Copying songs…";
+        Step = 3;
+        var progress = new System.Progress<RipProgress>(p =>
+        {
+            Progress = p.TrackNumber * 100d / Math.Max(1, p.TrackCount);
+            RipStatus = $"Copying song {p.TrackNumber} of {p.TrackCount}…";
+        });
+        return await RunAsync(async ct =>
+        {
+            var folder = await _export.ExportFilesAsync(disc.Files, album, Settings, progress, ct);
+            Progress = 100;
+            Step = 4;
+            RipStatus = $"Done: {disc.Files.Count} songs copied to {folder}.";
+            Notify?.Invoke("Copy complete", $"{disc.Files.Count} songs from the disc were copied to {folder}.", InfoBarSeverity.Success);
+        }, "The copy did not complete", () => RipStatus = "Copy stopped.",
+            message => RipStatus = $"Copy failed: {message} Check that the disc is readable and your music folder is available, then try again.");
     }
     private void ResetForNextDisc()
     {
@@ -346,6 +412,7 @@ public sealed class MainViewModel : ObservableBase
         _officialMetadata = null;
         _current = new AlbumMetadata();
         _disc = null;
+        _dataDisc = null;
         Tracks.Clear();
         Artist = Album = Date = Label = CatalogNumber = Barcode = "";
         SourceSummary = "";
@@ -369,7 +436,8 @@ public sealed class MainViewModel : ObservableBase
         };
     }
     public void Cancel() => _operation?.Cancel();
-    private async Task<bool> RunAsync(Func<CancellationToken, Task> work, string errorTitle, Action onStopped, bool showRipError = false)
+    /// <summary>Runs one operation. onStopped runs for any failure or cancel; onFailed (optional) then receives the error text.</summary>
+    private async Task<bool> RunAsync(Func<CancellationToken, Task> work, string errorTitle, Action onStopped, Action<string>? onFailed = null)
     {
         _operation?.Dispose();
         _operation = new CancellationTokenSource();
@@ -387,7 +455,7 @@ public sealed class MainViewModel : ObservableBase
         catch (Exception ex)
         {
             onStopped();
-            if (showRipError) RipStatus = $"Rip failed: {ex.Message} Check the drive, disc and ripping settings, then try again.";
+            onFailed?.Invoke(ex.Message);
             Notify?.Invoke(errorTitle, ex.Message, InfoBarSeverity.Error);
             return false;
         }
@@ -399,5 +467,7 @@ public sealed class MainViewModel : ObservableBase
         OnPropertyChanged(nameof(HeroSubtitle));
         OnPropertyChanged(nameof(HeroDetails));
     }
+    private static string FormatSize(long bytes) =>
+        bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.0} GB" : $"{Math.Max(1, bytes / (1L << 20))} MB";
     private static string Or(string value, string fallback) => string.IsNullOrWhiteSpace(value) ? fallback : value;
 }
