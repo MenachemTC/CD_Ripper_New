@@ -8,6 +8,10 @@
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Wraps the LAME MP3 encoder (LGPL) and ships its native library, so MP3 needs no separate download. -->
+    <PackageReference Include="NAudio.Lame" Version="2.1.0" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="CDRipper.Tests" />
   </ItemGroup>
 </Project>
