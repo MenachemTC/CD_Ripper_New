@@ -23,7 +23,7 @@ public static class DestinationKinds
 
 public sealed class AppSettings
 {
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     /// <summary>0 for files written by 1.x; used for one-time migration.</summary>
     public int SettingsVersion { get; set; }
@@ -45,10 +45,15 @@ public sealed class AppSettings
     // Ripping
     public string LocalStagingFolder { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "CD Ripper");
     public bool KeepLocalCopy { get; set; } = true;
-    public string OutputFormat { get; set; } = OutputFormats.Flac;
+    /// <summary>MP3 by default: small files that play everywhere. The MP3 encoder is built in.</summary>
+    public string OutputFormat { get; set; } = OutputFormats.Mp3;
+    /// <summary>MP3 quality in kbit/s (constant bitrate, 96 to 320).</summary>
+    public int Mp3BitRate { get; set; } = 192;
+    /// <summary>Optional: a lame.exe to use instead of the built-in MP3 encoder.</summary>
     public string Mp3EncoderPath { get; set; } = "";
     public string OpusEncoderPath { get; set; } = "";
-    public bool SecureMode { get; set; } = true;
+    /// <summary>Read every track twice and compare. Off by default: it doubles the time, and for MP3 it is rarely worth it.</summary>
+    public bool SecureMode { get; set; }
     /// <summary>Drive read offset correction in samples (see the AccurateRip drive offset list).</summary>
     public int DriveReadOffset { get; set; }
     /// <summary>Drive model the read offset was set for; used to warn when a different drive is used.</summary>
