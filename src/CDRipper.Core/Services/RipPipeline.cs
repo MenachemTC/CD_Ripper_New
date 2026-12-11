@@ -58,22 +58,24 @@ public sealed class RipPipeline
         Directory.CreateDirectory(albumFolder);
         var format = EncoderService.NormalizeFormat(settings.OutputFormat);
         var options = new RipOptions(settings.DriveReadOffset, settings.SecureMode, settings.SecureMode && settings.UseC2);
-        stage?.Invoke("Reading audio from the CD…");
+        stage?.Invoke("Reading audio from the CD\u2026");
         var rip = await _drive.RipToWaveAsync(disc, raw, options, progress, ct);
         string? hiddenWave = null;
         if (settings.RipHiddenTrack && disc.HasHiddenTrack)
         {
-            stage?.Invoke("Reading the hidden track before track 1…");
+            stage?.Invoke("Reading the hidden track before track 1\u2026");
             hiddenWave = await _drive.RipHiddenTrackAsync(disc, raw, options, rip.Stats, progress, ct);
         }
         AccurateRipResult? accurateRip = null;
         if (settings.VerifyAccurateRip)
         {
-            stage?.Invoke("Checking the rip against AccurateRip…");
+            stage?.Invoke("Checking the rip against AccurateRip\u2026");
             accurateRip = await _accurateRip.VerifyAsync(disc, rip.Files, ct);
         }
-        stage?.Invoke($"Encoding to {format}…");
-        var outputs = await _encoder.EncodeAsync(rip.Files, album, albumFolder, settings, progress, ct);
+        // Tracks with scratches that could not be read get "(87% recovered)" in their name and title.
+        var damageNotes = BuildDamageNotes(disc, rip.Stats);
+        stage?.Invoke($"Encoding to {format}\u2026");
+        var outputs = await _encoder.EncodeAsync(rip.Files, album, albumFolder, settings, progress, ct, damageNotes);
         string? hiddenOutput = null;
         if (hiddenWave is not null)
         {
@@ -93,7 +95,7 @@ public sealed class RipPipeline
         string? exported = null;
         if (settings.DestinationKind != DestinationKinds.None)
         {
-            stage?.Invoke("Copying the album to your library…");
+            stage?.Invoke("Copying the album to your library\u2026");
             exported = await _export.ExportAsync(albumFolder, album, settings, progress, ct);
             if (exported is not null && !settings.KeepLocalCopy)
             {
@@ -103,8 +105,25 @@ public sealed class RipPipeline
         var verification = BuildTrackVerification(disc, accurateRip, rip.Stats, settings.SecureMode);
         var summary = accurateRip?.Message ?? "AccurateRip verification is turned off.";
         if (rip.Stats.TotalSuspectSectors > 0) summary += $" {rip.Stats.TotalSuspectSectors} sectors could not be read consistently; see rip.log.";
+        if (damageNotes.Count > 0)
+            summary += $" {damageNotes.Count} {(damageNotes.Count == 1 ? "track has" : "tracks have")} scratches the drive could not read. Those spots are silent, and the track names show how much of each was recovered.";
         if (hiddenOutput is not null) summary += " A hidden track before track 1 was saved as track 00.";
         return new RipResult(albumFolder, exported, outputs, hiddenOutput, accurateRip, rip.Stats, verification, summary);
+    }
+
+    /// <summary>The percentage of a track that was recovered. Rounds down and never says 100 for a damaged track.</summary>
+    public static int RecoveredPercent(int unreadableSectors, int totalSectors) => TrackRipper.RecoveredPercent(unreadableSectors, totalSectors);
+
+    /// <summary>A note such as "(87% recovered)" for each track that had unreadable sectors. Undamaged tracks are not listed.</summary>
+    public static IReadOnlyDictionary<int, string> BuildDamageNotes(DiscInfo disc, RipStats stats)
+    {
+        var notes = new Dictionary<int, string>();
+        foreach (var track in disc.Tracks)
+        {
+            var unreadable = stats.UnreadableSectorsByTrack.GetValueOrDefault(track.Number);
+            if (unreadable > 0) notes[track.Number] = $"({RecoveredPercent(unreadable, track.SectorCount)}% recovered)";
+        }
+        return notes;
     }
 
     public static IReadOnlyDictionary<int, string> BuildTrackVerification(DiscInfo disc, AccurateRipResult? accurateRip, RipStats stats, bool secureMode)
@@ -115,10 +134,12 @@ public sealed class RipPipeline
             var parts = new List<string>();
             var result = accurateRip?.Tracks.FirstOrDefault(t => t.TrackNumber == track.Number);
             if (result is not null)
-                parts.Add(result.Matched ? $"✓ AccurateRip ({result.Confidence})" : accurateRip!.DiscFound ? "✗ No AccurateRip match" : "Not in AccurateRip");
-            if (stats.SuspectSectorsByTrack.TryGetValue(track.Number, out var suspect) && suspect > 0) parts.Add($"⚠ {suspect} suspect sectors");
-            else if (secureMode) parts.Add("Secure read OK");
-            map[track.Number] = string.Join(" · ", parts);
+                parts.Add(result.Matched ? $"\u2713 AccurateRip ({result.Confidence})" : accurateRip!.DiscFound ? "\u2717 No AccurateRip match" : "Not in AccurateRip");
+            var unreadable = stats.UnreadableSectorsByTrack.GetValueOrDefault(track.Number);
+            if (unreadable > 0) parts.Add($"\u26a0 {RecoveredPercent(unreadable, track.SectorCount)}% recovered (damaged spots skipped)");
+            if (stats.SuspectSectorsByTrack.TryGetValue(track.Number, out var suspect) && suspect > 0) parts.Add($"\u26a0 {suspect} suspect sectors");
+            else if (secureMode && unreadable == 0) parts.Add("Secure read OK");
+            map[track.Number] = string.Join(" \u00b7 ", parts);
         }
         return map;
     }
