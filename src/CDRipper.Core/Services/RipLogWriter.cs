@@ -21,7 +21,7 @@ public static class RipLogWriter
         sb.AppendLine();
         sb.AppendLine($"Drive: {disc.DriveLetter}{(string.IsNullOrWhiteSpace(disc.DriveModel) ? "" : $" ({disc.DriveModel})")}");
         sb.AppendLine($"Read offset correction: {options.ReadOffsetSamples} samples");
-        sb.AppendLine($"Read mode: {(options.SecureMode ? "Secure (double read, re-read on mismatch)" : "Burst")}");
+        sb.AppendLine($"Read mode: {(options.SecureMode ? "Secure (every track read twice and compared, re-read on mismatch)" : "Quick (single pass)")}");
         if (options.SecureMode && options.UseC2)
             sb.AppendLine(stats.C2Available switch
             {
@@ -45,6 +45,9 @@ public static class RipLogWriter
             sb.AppendLine($"Track {track.Number:00}");
             if (i < outputFiles.Count) sb.AppendLine($"  File: {Path.GetFileName(outputFiles[i])}");
             sb.AppendLine($"  Start sector: {track.StartLba}  Length: {track.Duration:mm\\:ss} ({track.SectorCount} sectors)");
+            var unreadable = stats.UnreadableSectorsByTrack.GetValueOrDefault(track.Number);
+            if (unreadable > 0)
+                sb.AppendLine($"  Damaged: {unreadable} of {track.SectorCount} sectors could not be read and were replaced with silence ({RipPipeline.RecoveredPercent(unreadable, track.SectorCount)}% recovered)");
             if (options.SecureMode)
             {
                 var suspect = stats.SuspectSectorsByTrack.GetValueOrDefault(track.Number);
@@ -66,6 +69,8 @@ public static class RipLogWriter
             sb.AppendLine(stats.TotalSuspectSectors == 0
                 ? $"Secure read: no errors ({stats.RereadBlocks} blocks needed re-reading)."
                 : $"Secure read: {stats.TotalSuspectSectors} suspect sectors. These tracks may contain audible errors.");
+        if (stats.TotalUnreadableSectors > 0)
+            sb.AppendLine($"Unreadable: {stats.TotalUnreadableSectors} sectors could not be read (scratches) and are silent in the output.");
         sb.AppendLine("End of log");
 
         var path = Path.Combine(folder, "rip.log");
