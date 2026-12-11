@@ -1,10 +1,15 @@
 using CDRipper.Models;
+using NAudio.Lame;
 
 namespace CDRipper.Services;
 
 /// <summary>Encodes ripped WAV files to the chosen format and tags them.</summary>
 public sealed class EncoderService
 {
+    private const long MaxEmbeddedCoverBytes = 1_500_000;
+    private static readonly object LameLock = new();
+    private static bool _lameLoaded;
+
     public static string BundledFlacPath => Path.Combine(AppContext.BaseDirectory, "tools", "flac.exe");
 
     public static string Extension(string format) => format.ToUpperInvariant() switch
@@ -18,35 +23,65 @@ public sealed class EncoderService
     public static string NormalizeFormat(string? format)
         => OutputFormats.All.FirstOrDefault(f => f.Equals(format, StringComparison.OrdinalIgnoreCase)) ?? OutputFormats.Flac;
 
-    /// <summary>Encodes tracks 1..N (the WAV list is in disc order).</summary>
-    public async Task<IReadOnlyList<string>> EncodeAsync(IReadOnlyList<string> waveFiles, AlbumMetadata album, string destination, AppSettings settings, IProgress<RipProgress>? progress, CancellationToken ct)
+    /// <summary>
+    /// Encodes tracks 1..N (the WAV list is in disc order). Several tracks are encoded at the same time.
+    /// <paramref name="damageNotes"/> maps a track number to a note such as "(87% recovered)" that is added to its name and title.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> EncodeAsync(IReadOnlyList<string> waveFiles, AlbumMetadata album, string destination, AppSettings settings, IProgress<RipProgress>? progress, CancellationToken ct, IReadOnlyDictionary<int, string>? damageNotes = null)
     {
-        var result = new List<string>();
+        var format = NormalizeFormat(settings.OutputFormat);
+        Directory.CreateDirectory(destination);
+
+        // Work out every file name first, so tracks encoded at the same time can never choose the same name.
+        var plan = new List<(string Wave, TrackMetadata Track, string Output)>();
+        var planned = new List<string>();
         for (var i = 0; i < waveFiles.Count; i++)
         {
             var number = i + 1;
             var track = album.Tracks.FirstOrDefault(x => x.Number == number)
                 ?? new TrackMetadata { Number = number, Title = $"Track {number:00}", Artist = album.Artist };
-            progress?.Report(new RipProgress(number, waveFiles.Count, 0, $"Encoding track {number:00} to {NormalizeFormat(settings.OutputFormat)}"));
-            result.Add(await EncodeTrackAsync(waveFiles[i], album, track, waveFiles.Count, destination, settings, result, ct));
-            progress?.Report(new RipProgress(number, waveFiles.Count, 100, $"Encoded track {number:00}"));
+            if (damageNotes is not null && damageNotes.TryGetValue(number, out var note)) track = WithNote(track, note);
+            var output = UniquePath(destination, FileNamer.Format(settings.FileNameTemplate, album, track, waveFiles.Count), Extension(format), number, planned);
+            planned.Add(output);
+            plan.Add((waveFiles[i], track, output));
         }
-        return result;
+
+        progress?.Report(new RipProgress(1, Math.Max(1, waveFiles.Count), 0, $"Encoding {waveFiles.Count} tracks to {format}"));
+        var done = 0;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Parallelism(format), CancellationToken = ct };
+        await Parallel.ForEachAsync(plan, options, async (item, token) =>
+        {
+            await EncodeToAsync(item.Wave, item.Output, album, item.Track, waveFiles.Count, settings, token);
+            var finished = Interlocked.Increment(ref done);
+            progress?.Report(new RipProgress(finished, waveFiles.Count, 100, $"Encoded {finished} of {waveFiles.Count} tracks to {format}"));
+        });
+        return planned;
     }
 
     /// <summary>Encodes one track. <paramref name="alreadyWritten"/> is used to avoid duplicate file names.</summary>
     public async Task<string> EncodeTrackAsync(string waveFile, AlbumMetadata album, TrackMetadata track, int trackTotal, string destination, AppSettings settings, IReadOnlyCollection<string> alreadyWritten, CancellationToken ct)
     {
+        var format = NormalizeFormat(settings.OutputFormat);
+        Directory.CreateDirectory(destination);
+        var output = UniquePath(destination, FileNamer.Format(settings.FileNameTemplate, album, track, trackTotal), Extension(format), track.Number, alreadyWritten);
+        await EncodeToAsync(waveFile, output, album, track, trackTotal, settings, ct);
+        return output;
+    }
+
+    private static async Task EncodeToAsync(string waveFile, string output, AlbumMetadata album, TrackMetadata track, int trackTotal, AppSettings settings, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
         var format = NormalizeFormat(settings.OutputFormat);
         var encoder = ResolveEncoder(format, settings);
-        Directory.CreateDirectory(destination);
         var cover = EmbeddableCover(album.CoverPath);
-        var output = UniquePath(destination, FileNamer.Format(settings.FileNameTemplate, album, track, trackTotal), Extension(format), track.Number, alreadyWritten);
 
         if (format == OutputFormats.Wav)
         {
             File.Copy(waveFile, output, overwrite: false);
+        }
+        else if (format == OutputFormats.Mp3 && encoder is null)
+        {
+            await Task.Run(() => EncodeMp3(waveFile, output, album, track, trackTotal, cover, settings.Mp3BitRate), ct);
         }
         else
         {
@@ -60,9 +95,60 @@ public sealed class EncoderService
         }
 
         if (!File.Exists(output) || new FileInfo(output).Length == 0) throw new IOException($"The {format} encoder did not produce {Path.GetFileName(output)}.");
-        return output;
     }
 
+    private static int Parallelism(string format)
+        => format == OutputFormats.Wav ? 1 : Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
+
+    private static TrackMetadata WithNote(TrackMetadata track, string note)
+    {
+        var title = string.IsNullOrWhiteSpace(track.Title) ? $"Track {track.Number:00}" : track.Title;
+        return new TrackMetadata { Number = track.Number, Title = $"{title} {note}", Artist = track.Artist, Duration = track.Duration };
+    }
+
+    /// <summary>
+    /// Encodes a WAV to MP3 with the LAME encoder that ships with the app, writing the tags and cover art.
+    /// Nothing has to be installed.
+    /// </summary>
+    internal static void EncodeMp3(string waveFile, string output, AlbumMetadata album, TrackMetadata track, int total, string? coverPath, int bitRate)
+    {
+        LoadLame();
+        var year = album.Date.Length >= 4 ? album.Date[..4] : "";
+        var tag = new ID3TagData
+        {
+            Title = string.IsNullOrWhiteSpace(track.Title) ? $"Track {track.Number:00}" : track.Title,
+            Artist = ArtistOf(album, track),
+            Album = album.Album,
+            Year = year.Length > 0 ? year : null,
+            Track = track.Number > 0 ? $"{track.Number}/{total}" : null,
+            AlbumArtist = string.IsNullOrWhiteSpace(album.Artist) ? null : album.Artist,
+        };
+        if (coverPath is not null)
+        {
+            try
+            {
+                if (new FileInfo(coverPath).Length <= MaxEmbeddedCoverBytes) tag.AlbumArt = File.ReadAllBytes(coverPath);
+            }
+            catch (IOException) { }
+        }
+        using var reader = new NAudio.Wave.WaveFileReader(waveFile);
+        using var writer = new LameMP3FileWriter(output, reader.WaveFormat, Math.Clamp(bitRate, 96, 320), tag);
+        reader.CopyTo(writer);
+    }
+
+    private static void LoadLame()
+    {
+        if (_lameLoaded) return;
+        lock (LameLock)
+        {
+            if (_lameLoaded) return;
+            try { LameDLL.LoadNativeDLL(new[] { AppContext.BaseDirectory }); }
+            catch (Exception) { /* The default search order is tried next. */ }
+            _lameLoaded = true;
+        }
+    }
+
+    /// <summary>The external encoder to run, or null when the format is encoded without one (WAV, or MP3 with the built-in encoder).</summary>
     internal static string? ResolveEncoder(string format, AppSettings settings)
     {
         switch (NormalizeFormat(format))
@@ -70,8 +156,7 @@ public sealed class EncoderService
             case OutputFormats.Wav:
                 return null;
             case OutputFormats.Mp3:
-                if (File.Exists(settings.Mp3EncoderPath)) return settings.Mp3EncoderPath;
-                throw new FileNotFoundException("MP3 output needs the LAME encoder. Download lame.exe and choose it in Settings → Ripping.");
+                return !string.IsNullOrWhiteSpace(settings.Mp3EncoderPath) && File.Exists(settings.Mp3EncoderPath) ? settings.Mp3EncoderPath : null;
             case OutputFormats.Opus:
                 if (File.Exists(settings.OpusEncoderPath)) return settings.OpusEncoderPath;
                 throw new FileNotFoundException("Opus output needs opusenc.exe from opus-tools. Download it and choose it in Settings → Ripping.");
