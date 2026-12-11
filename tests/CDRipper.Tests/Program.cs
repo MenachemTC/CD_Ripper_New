@@ -500,6 +500,108 @@ Test("per-track verification text mentions recovered percentage for damaged trac
     Equal("Secure read OK", map[2]);
 });
 
+// ---- Album cover search ----
+string ItunesJson(params (string Artist, string Album, int Tracks, string Art)[] items) =>
+    JsonSerializer.Serialize(new
+    {
+        resultCount = items.Length,
+        results = items.Select(i => new { wrapperType = "collection", artistName = i.Artist, collectionName = i.Album, trackCount = i.Tracks, artworkUrl100 = i.Art }).ToArray(),
+    });
+Test("iTunes results are read and the artwork is requested in full size", () =>
+{
+    var art = WebAddress.Https("is1-ssl.mzstatic.com/image/thumb/Music/ab/cd/source/100x100bb.jpg");
+    using var doc = JsonDocument.Parse(ItunesJson(("Miles Davis", "Kind of Blue (Legacy Edition)", 9, art), ("No Art Band", "No Art", 3, "")));
+    var found = CoverArtService.ParseItunes(doc.RootElement);
+    Equal(1, found.Count);
+    Equal("Miles Davis", found[0].Artist);
+    Equal("Kind of Blue (Legacy Edition)", found[0].Album);
+    Equal(9, found[0].TrackCount);
+    True(found[0].ImageUrl.EndsWith("/1000x1000bb.jpg", StringComparison.Ordinal), found[0].ImageUrl);
+});
+Test("Deezer results are read and entries without artwork are dropped", () =>
+{
+    var cover = WebAddress.Https("e-cdns-images.dzcdn.net/images/cover/abc/1000x1000-000000-80-0-0.jpg");
+    var json = JsonSerializer.Serialize(new
+    {
+        data = new[]
+        {
+            new { title = "Kind of Blue", nb_tracks = 9, cover_xl = cover, artist = new { name = "Miles Davis" } },
+            new { title = "No Art", nb_tracks = 1, cover_xl = "", artist = new { name = "Someone" } },
+        },
+    });
+    using var doc = JsonDocument.Parse(json);
+    var found = CoverArtService.ParseDeezer(doc.RootElement);
+    Equal(1, found.Count);
+    Equal("Miles Davis", found[0].Artist);
+    Equal("Deezer", found[0].Source);
+    Equal(cover, found[0].ImageUrl);
+});
+Test("only covers whose artist and album both match are accepted, best match first", () =>
+{
+    var candidates = new List<CoverCandidate>
+    {
+        new("Miles Davis", "Kind of Blue - Live", 12, "live", "iTunes"),
+        new("Miles Davis", "Kind of Blue (Legacy Edition)", 9, "legacy", "iTunes"),
+        new("Someone Else", "Kind of Blue", 9, "other-artist", "iTunes"),
+        new("Miles Davis", "Sketches of Spain", 6, "other-album", "iTunes"),
+    };
+    var ranked = CoverArtService.Rank(candidates, "Miles Davis", "Kind of Blue", 9);
+    Equal(2, ranked.Count);
+    Equal("legacy", ranked[0].ImageUrl);
+    Equal("live", ranked[1].ImageUrl);
+});
+Test("a short album name does not match a much longer one that merely contains it", () =>
+{
+    var candidates = new List<CoverCandidate> { new("Artist", "Live at Wembley Stadium 1986", 20, "x", "iTunes") };
+    Equal(0, CoverArtService.Rank(candidates, "Artist", "Live", 20).Count);
+});
+Test("Hebrew artist and album names match, ignoring an English name in brackets", () =>
+{
+    var candidates = new List<CoverCandidate>
+    {
+        new("אברהם פריד (Avraham Fried)", "אני מאמין", 10, "hebrew", "Deezer"),
+        new("אברהם פריד", "אלבום אחר", 10, "other", "Deezer"),
+    };
+    var ranked = CoverArtService.Rank(candidates, "אברהם פריד", "אני מאמין", 10);
+    Equal(1, ranked.Count);
+    Equal("hebrew", ranked[0].ImageUrl);
+});
+Test("names are compared without case, punctuation or bracketed edition text", () =>
+{
+    Equal("kindofblue", CoverArtService.Normalize("Kind of Blue (Legacy Edition)"));
+    Equal("simonandgarfunkel", CoverArtService.Normalize("Simon & Garfunkel"));
+    Equal("simonandgarfunkel", CoverArtService.Normalize("SIMON AND GARFUNKEL"));
+    Equal("deluxe", CoverArtService.Normalize("(Deluxe)"));
+});
+Test("only the catalogues' own secure image servers are downloaded from", () =>
+{
+    True(CoverArtService.IsAllowedImageHost(WebAddress.Https("is1-ssl.mzstatic.com/image/a.jpg")), "mzstatic should be allowed");
+    True(CoverArtService.IsAllowedImageHost(WebAddress.Https("e-cdns-images.dzcdn.net/a.jpg")), "dzcdn should be allowed");
+    True(!CoverArtService.IsAllowedImageHost(WebAddress.Http("is1-ssl.mzstatic.com/a.jpg")), "plain http was accepted");
+    True(!CoverArtService.IsAllowedImageHost(WebAddress.Https("mzstatic.com.evil.example/a.jpg")), "look-alike host was accepted");
+    True(!CoverArtService.IsAllowedImageHost(WebAddress.Https("example.com/a.jpg")), "unknown host was accepted");
+    True(!CoverArtService.IsAllowedImageHost("not a url"), "garbage was accepted");
+});
+Test("only real JPEG and PNG images are accepted as covers", () =>
+{
+    Equal(".jpg", CoverArtService.ImageExtension(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 0x00 }));
+    Equal(".png", CoverArtService.ImageExtension(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }));
+    Equal(null, CoverArtService.ImageExtension(Encoding.ASCII.GetBytes("<html>sorry</html>")));
+    Equal(null, CoverArtService.ImageExtension(new byte[] { 0xFF, 0xD8 }));
+});
+Test("a cover that was already downloaded is reused without asking the internet", () =>
+{
+    var folder = TempDir();
+    var bytes = new byte[6000];
+    bytes[0] = 0xFF; bytes[1] = 0xD8; bytes[2] = 0xFF;
+    var saved = Path.Combine(folder, CoverArtService.CacheKey("Miles Davis", "Kind of Blue") + ".jpg");
+    File.WriteAllBytes(saved, bytes);
+    var found = new CoverArtService().FindAsync("  miles davis ", "KIND OF BLUE (Deluxe)", 9, folder, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(saved, found);
+    Equal(null, new CoverArtService().FindAsync("", "Album", 1, folder, CancellationToken.None).GetAwaiter().GetResult());
+    Equal(null, new CoverArtService().FindAsync("Artist", "   ", 1, folder, CancellationToken.None).GetAwaiter().GetResult());
+});
+
 // ---- AccurateRip & offset detection ----
 Test("AccurateRip disc IDs", () =>
 {
