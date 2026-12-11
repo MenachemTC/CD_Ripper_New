@@ -67,8 +67,15 @@ public sealed class SettingsStore
         // 1.x only knew NFS; keep exporting there if it was configured.
         if (settings.SettingsVersion < 2 && !string.IsNullOrWhiteSpace(settings.NfsServer) && settings.DestinationKind == DestinationKinds.None)
             settings.DestinationKind = DestinationKinds.Nfs;
+        // Version 4: discs are converted to MP3 and ripped in one quick pass. This is applied once; the choices
+        // can be changed again in Settings and will then be kept.
+        if (settings.SettingsVersion < 4)
+        {
+            settings.OutputFormat = OutputFormats.Mp3;
+            settings.SecureMode = false;
+        }
         if (!OutputFormats.All.Contains(settings.OutputFormat, StringComparer.OrdinalIgnoreCase))
-            settings.OutputFormat = OutputFormats.Flac;
+            settings.OutputFormat = OutputFormats.Mp3;
         if (string.IsNullOrWhiteSpace(settings.FileNameTemplate)) settings.FileNameTemplate = FileNamer.DefaultTemplate;
         settings.SettingsVersion = AppSettings.CurrentVersion;
     }
