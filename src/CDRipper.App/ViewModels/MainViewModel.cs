@@ -14,6 +14,7 @@ public sealed class MainViewModel : ObservableBase
 {
     private readonly AiMetadataService _ai = new();
     private readonly MusicBrainzService _musicBrainz = new();
+    private readonly CoverArtService _covers = new();
     private readonly CdDriveService _drives = new();
     private readonly RipPipeline _pipeline = new();
     private readonly ExportService _export = new();
@@ -23,6 +24,7 @@ public sealed class MainViewModel : ObservableBase
     private AlbumMetadata _current = new();
     private DiscInfo? _disc;
     private DataDiscContents? _dataDisc;
+    private string _officialCoverPath = "";
     private CancellationTokenSource? _operation;
     private ImageSource? _coverImage;
     private Brush _heroBrush = new SolidColorBrush(Colors.Transparent);
@@ -105,6 +107,9 @@ public sealed class MainViewModel : ObservableBase
     public double Step3Opacity => Step >= 2 ? 1.0 : 0.45;
     public double Step4Opacity => Step >= 3 ? 1.0 : 0.45;
 
+    /// <summary>True when the disc already has a cover from MusicBrainz, so no search by name is needed.</summary>
+    private bool HasOfficialCover => File.Exists(_current.CoverPath) || File.Exists(_officialCoverPath);
+
     public async Task LoadAsync()
     {
         Settings = Store.Load();
@@ -166,6 +171,32 @@ public sealed class MainViewModel : ObservableBase
             HeroBrush = brush;
         }
     }
+    /// <summary>
+    /// Looks for the official album cover by the artist and album names now on screen. Used when MusicBrainz has no
+    /// cover. Returns the saved image, or null. A failed or slow search never stops anything; only the user's own
+    /// Cancel does.
+    /// </summary>
+    private async Task<string?> FindCoverAsync(int trackCount, CancellationToken ct)
+    {
+        var artist = Artist.Trim();
+        var album = Album.Trim();
+        if (artist.Length == 0 || album.Length == 0) return null;
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(25));
+            var folder = Path.Combine(Path.GetTempPath(), "CD Ripper", "covers");
+            return await _covers.FindAsync(artist, album, trackCount, folder, limit.Token);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception) { return null; }
+    }
+    /// <summary>Shows the cover found by name, unless the disc already has one or the user chose a photo.</summary>
+    private async Task ShowFoundCoverAsync(CancellationToken ct)
+    {
+        if (HasOfficialCover || _photos.Count > 0) return;
+        if (await FindCoverAsync(_disc?.Tracks.Count ?? 0, ct) is { } cover) await ShowCoverAsync(cover);
+    }
     public async Task AnalyzeAsync()
     {
         if (_photos.Count == 0)
@@ -180,6 +211,7 @@ public sealed class MainViewModel : ObservableBase
             AiStatus = $"AI found {Or(_aiMetadata.Artist, "an unknown artist")} — {Or(_aiMetadata.Album, "unknown album")}" +
                        (_aiMetadata.Tracks.Count > 0 ? $" and {_aiMetadata.Tracks.Count} track titles." : ".");
             ApplyMergedMetadata();
+            await ShowFoundCoverAsync(ct);
         }, "AI cover reading failed", () => AiStatus = "Analysis stopped. Check Settings → Test connection, then try again.");
     }
     public void RefreshDrives()
@@ -198,6 +230,7 @@ public sealed class MainViewModel : ObservableBase
         if (SelectedDrive is not string drive) throw new InvalidOperationException("Connect an optical drive and select Refresh.");
         _disc = null;
         _dataDisc = null;
+        _officialCoverPath = "";
         OnPropertyChanged(nameof(HeroEyebrow));
         DiscStatus = "Reading the table of contents…";
         try
@@ -221,6 +254,7 @@ public sealed class MainViewModel : ObservableBase
             if (cover is not null)
             {
                 _officialMetadata.CoverPath = cover;
+                _officialCoverPath = cover;
                 if (_photos.Count == 0) await ShowCoverAsync(cover);
             }
             DiscStatus = $"Matched on MusicBrainz: {_officialMetadata.Artist} — {_officialMetadata.Album}.";
@@ -235,6 +269,7 @@ public sealed class MainViewModel : ObservableBase
             DiscStatus += $" There are {TimeSpan.FromSeconds(_disc.HiddenTrackSectors / 75d).ToString(@"m\:ss")} of hidden audio before track 1" +
                           (Settings.RipHiddenTrack ? "; it will be saved as track 00." : " (turned off in Settings).");
         ApplyMergedMetadata();
+        await ShowFoundCoverAsync(ct);
         OnPropertyChanged(nameof(HeroEyebrow));
     }
     /// <summary>Handles a disc that is not an audio CD: lists its music files so they can be copied as they are.</summary>
@@ -370,6 +405,17 @@ public sealed class MainViewModel : ObservableBase
         foreach (var track in Tracks) track.Verification = "";
         return await RunAsync(async ct =>
         {
+            // Names may have been typed or edited since the disc was read, so look for the official cover now.
+            // A cover found earlier for the same names is reused instantly. A missing cover never stops the rip.
+            if (!HasOfficialCover)
+            {
+                RipStatus = "Looking for the album cover…";
+                if (await FindCoverAsync(_disc!.Tracks.Count, ct) is { } foundCover)
+                {
+                    album.CoverPath = foundCover;
+                    if (_photos.Count == 0) await ShowCoverAsync(foundCover);
+                }
+            }
             var result = await _pipeline.RunAsync(_disc!, album, Settings, progress, stage => RipStatus = stage, ct);
             foreach (var track in Tracks)
                 if (result.TrackVerification.TryGetValue(track.Number, out var text)) track.Verification = text;
@@ -413,6 +459,7 @@ public sealed class MainViewModel : ObservableBase
         _current = new AlbumMetadata();
         _disc = null;
         _dataDisc = null;
+        _officialCoverPath = "";
         Tracks.Clear();
         Artist = Album = Date = Label = CatalogNumber = Barcode = "";
         SourceSummary = "";
@@ -426,7 +473,10 @@ public sealed class MainViewModel : ObservableBase
     }
     private AlbumMetadata BuildAlbum()
     {
-        var cover = File.Exists(_current.CoverPath) ? _current.CoverPath : _photos.FirstOrDefault() ?? "";
+        // Cover order: the one MusicBrainz supplied, then (added at rip time) one found by name, then the user's photo.
+        var cover = File.Exists(_current.CoverPath) ? _current.CoverPath
+            : File.Exists(_officialCoverPath) ? _officialCoverPath
+            : (_photos.FirstOrDefault() ?? "");
         return new AlbumMetadata
         {
             Artist = Artist.Trim(), Album = Album.Trim(), Date = Date.Trim(), Label = Label.Trim(),
