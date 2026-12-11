@@ -280,6 +280,67 @@ Test("READ CD request asks for CD-DA with C2 pointers", () =>
     Equal((byte)0x12, request[45]);
 });
 
+// ---- MP3 / data discs ----
+Test("a data disc error is recognised so MP3 discs can be copied instead", () =>
+{
+    var error = Throws<InvalidDataException>(() => CdDriveService.ParseToc(BuildToc(1, 1, (4, 1, 0), (4, 0xAA, 1000)), 4 + 2 * 8, "D:"));
+    True(DataDiscService.IsDataDiscError(error), error.Message);
+    True(!DataDiscService.IsDataDiscError(new InvalidDataException("This disc has no tracks.")), "other disc errors must not be treated as data discs");
+    True(!DataDiscService.IsDataDiscError(new InvalidOperationException("This is a data disc")), "only table-of-contents errors count");
+});
+Test("music files are found on a data disc and other files are ignored", () =>
+{
+    var disc = TempDir();
+    Directory.CreateDirectory(Path.Combine(disc, "Rock"));
+    File.WriteAllText(Path.Combine(disc, "02 - Two.MP3"), "b");
+    File.WriteAllText(Path.Combine(disc, "Rock", "01 - One.mp3"), "a");
+    File.WriteAllText(Path.Combine(disc, "readme.txt"), "x");
+    File.WriteAllText(Path.Combine(disc, "cover.jpg"), "x");
+    var files = DataDiscService.ScanFolder(disc, CancellationToken.None);
+    Equal(2, files.Count);
+    Equal("02 - Two.MP3", files[0].RelativePath);
+    Equal(Path.Combine("Rock", "01 - One.mp3"), files[1].RelativePath);
+    Equal(2L, files.Sum(f => f.Length));
+});
+Test("a folder with no music files gives an empty list", () =>
+{
+    var disc = TempDir();
+    File.WriteAllText(Path.Combine(disc, "setup.exe"), "x");
+    File.WriteAllText(Path.Combine(disc, "notes.txt"), "x");
+    Equal(0, DataDiscService.ScanFolder(disc, CancellationToken.None).Count);
+});
+Test("MP3 disc files are copied to the library with their folders kept", () =>
+{
+    var disc = TempDir();
+    Directory.CreateDirectory(Path.Combine(disc, "Rock"));
+    File.WriteAllText(Path.Combine(disc, "Rock", "01 - One.mp3"), "audio-one");
+    File.WriteAllText(Path.Combine(disc, "02 - Two.mp3"), "audio-two");
+    File.WriteAllText(Path.Combine(disc, "readme.txt"), "not music");
+    var found = DataDiscService.ScanFolder(disc, CancellationToken.None);
+    var library = TempDir();
+    var settings = new AppSettings { DestinationKind = DestinationKinds.Folder, DestinationFolder = library };
+    var album = new AlbumMetadata { Artist = "MP3 Discs", Album = "Road Trip" };
+    var final = new ExportService().ExportFilesAsync(found, album, settings, null, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(Path.Combine(library, "MP3 Discs", "Road Trip"), final);
+    Equal("audio-one", File.ReadAllText(Path.Combine(final, "Rock", "01 - One.mp3")));
+    Equal("audio-two", File.ReadAllText(Path.Combine(final, "02 - Two.mp3")));
+    True(!File.Exists(Path.Combine(final, "readme.txt")), "non-music file was copied");
+    True(!Directory.EnumerateDirectories(Path.Combine(library, "MP3 Discs"), ".partial-*").Any(), "partial folder left behind");
+    var second = new ExportService().ExportFilesAsync(found, album, settings, null, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(Path.Combine(library, "MP3 Discs", "Road Trip (2)"), second);
+});
+Test("MP3 disc files go to the local music folder when no library is set", () =>
+{
+    var disc = TempDir();
+    File.WriteAllText(Path.Combine(disc, "Song.mp3"), "song");
+    var staging = TempDir();
+    var settings = new AppSettings { DestinationKind = DestinationKinds.None, LocalStagingFolder = staging };
+    var found = DataDiscService.ScanFolder(disc, CancellationToken.None);
+    var final = new ExportService().ExportFilesAsync(found, new AlbumMetadata { Artist = "MP3 Discs", Album = "Disc" }, settings, null, CancellationToken.None).GetAwaiter().GetResult();
+    Equal(Path.Combine(staging, "MP3 Discs", "Disc"), final);
+    True(File.Exists(Path.Combine(final, "Song.mp3")), "song not copied");
+});
+
 // ---- AccurateRip & offset detection ----
 Test("AccurateRip disc IDs", () =>
 {
@@ -349,8 +410,8 @@ Test("per-track verification text", () =>
     var stats = new RipStats();
     stats.SuspectSectorsByTrack[2] = 3;
     var map = RipPipeline.BuildTrackVerification(twoTrackDisc, ar, stats, secureMode: true);
-    Equal("✓ AccurateRip (12) · Secure read OK", map[1]);
-    Equal("✗ No AccurateRip match · ⚠ 3 suspect sectors", map[2]);
+    Equal("\u2713 AccurateRip (12) \u00b7 Secure read OK", map[1]);
+    Equal("\u2717 No AccurateRip match \u00b7 \u26a0 3 suspect sectors", map[2]);
 });
 Test("silence detection", () =>
 {
