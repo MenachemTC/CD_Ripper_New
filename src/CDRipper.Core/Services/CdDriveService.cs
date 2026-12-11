@@ -1,7 +1,5 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using CDRipper.Models;
@@ -16,9 +14,16 @@ public sealed class RipStats
     public int RereadBlocks { get; set; }
     public int TotalSuspectSectors => SuspectSectorsByTrack.Values.Sum();
 
+    /// <summary>Sectors per track that the drive could not read (a scratch). They are replaced with silence.</summary>
+    public Dictionary<int, int> UnreadableSectorsByTrack { get; } = [];
+    public int TotalUnreadableSectors => UnreadableSectorsByTrack.Values.Sum();
+
     /// <summary>null = not tried, true = drive returned C2 data, false = drive or Windows refused C2 reads.</summary>
     public bool? C2Available { get; set; }
     public int C2ErrorBlocks { get; set; }
+
+    /// <summary>Failed reads in a row with no success in between, across tracks. Used to stop when the drive stops responding.</summary>
+    internal int ConsecutiveFailedReads { get; set; }
 }
 
 public sealed record RipOutput(IReadOnlyList<string> Files, RipStats Stats);
@@ -37,15 +42,13 @@ public sealed class CdDriveService
     private const uint GenericRead = 0x80000000, GenericWrite = 0x40000000, FileReadAttributes = 0x80;
     private const uint ShareRead = 1, ShareWrite = 2, OpenExisting = 3;
 
-    private const int RawSectorSize = 2352, CookedSectorSize = 2048, CddaTrackMode = 2, BytesPerSample = 4;
+    private const int RawSectorSize = 2352, CookedSectorSize = 2048, CddaTrackMode = 2;
     private const int C2BytesPerSector = 294;
     private const int DataTrackControlBit = 0x04;
     /// <summary>Gap between the audio session and the data session on an Enhanced CD (lead-out + lead-in + pregap).</summary>
     private const int EnhancedCdSessionGap = 11400;
     private const int SectorsPerRead = 20;
     private const int CacheBustSectors = 20;
-    private const int MaxSecureRereads = 14;
-    private static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(100);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
@@ -231,13 +234,14 @@ public sealed class CdDriveService
             var files = new List<string>();
             var stats = new RipStats();
             using var handle = Open(disc.DriveLetter, preferWrite: options.UseC2);
+            var source = new DriveSectorSource(handle, disc.LeadOutLba);
             var index = 0;
             foreach (var track in disc.Tracks)
             {
                 ct.ThrowIfCancellationRequested();
                 index++;
                 var path = Path.Combine(folder, $"{track.Number:00}.wav");
-                RipTrack(handle, disc, track, options, stats, path, index, disc.Tracks.Count, progress, ct);
+                TrackRipper.RipTrack(source, disc.LeadOutLba, track, options, stats, path, index, disc.Tracks.Count, progress, ct);
                 files.Add(path);
             }
             return new RipOutput(files, stats);
@@ -259,21 +263,29 @@ public sealed class CdDriveService
             {
                 using var handle = Open(disc.DriveLetter, preferWrite: options.UseC2);
                 var hidden = new DiscTrack { Number = 0, StartLba = 0, EndLba = disc.HiddenTrackSectors };
-                RipTrack(handle, disc, hidden, options, stats, path, 0, disc.Tracks.Count, progress, ct);
+                TrackRipper.RipTrack(new DriveSectorSource(handle, disc.LeadOutLba), disc.LeadOutLba, hidden, options, stats, path, 0, disc.Tracks.Count, progress, ct);
             }, ct);
         }
-        catch (Win32Exception)
+        catch (Exception ex) when (ex is Win32Exception or DriveStoppedException)
         {
             // Many drives cannot read the pregap of track 1.
-            TryDelete(path);
+            ForgetHiddenTrack(stats, path);
             return null;
         }
         if (WaveFile.IsSilent(path))
         {
-            TryDelete(path);
+            ForgetHiddenTrack(stats, path);
             return null;
         }
         return path;
+    }
+
+    private static void ForgetHiddenTrack(RipStats stats, string path)
+    {
+        TryDelete(path);
+        stats.UnreadableSectorsByTrack.Remove(0);
+        stats.SuspectSectorsByTrack.Remove(0);
+        stats.ConsecutiveFailedReads = 0;
     }
 
     /// <summary>Reads a raw sector range (no offset correction). Used by drive offset detection.</summary>
@@ -286,100 +298,44 @@ public sealed class CdDriveService
         {
             ct.ThrowIfCancellationRequested();
             var count = Math.Min(SectorsPerRead, sectors - done);
-            var data = ReadRange(handle, startLba + done, count, leadOut, secure: false, useC2: false, 0, new RipStats());
+            var data = ReadClamped(handle, startLba + done, count, leadOut);
             Buffer.BlockCopy(data, 0, result, done * RawSectorSize, data.Length);
             done += count;
         }
         return result;
     }
 
-    private static void RipTrack(SafeFileHandle handle, DiscInfo disc, DiscTrack track, RipOptions options, RipStats stats, string path, int index, int count, IProgress<RipProgress>? progress, CancellationToken ct)
-    {
-        var totalBytes = (long)track.SectorCount * RawSectorSize;
-        using var output = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-        WaveFile.WriteHeader(output, checked((int)totalBytes));
-
-        // Offset correction: shift the read window by the drive's read offset (in samples).
-        var cursor = (long)track.StartLba * RawSectorSize + (long)options.ReadOffsetSamples * BytesPerSample;
-        var remaining = totalBytes;
-        var name = track.Number == 0 ? "hidden track" : $"track {track.Number:00}";
-        var label = options.SecureMode ? "Securely reading" : "Reading";
-        var sinceReport = Stopwatch.StartNew();
-        progress?.Report(new RipProgress(Math.Max(index, 1), count, 0, $"{label} {name}"));
-        while (remaining > 0)
-        {
-            ct.ThrowIfCancellationRequested();
-            var lba = (int)Math.Floor(cursor / (double)RawSectorSize);
-            var within = (int)(cursor - (long)lba * RawSectorSize);
-            var sectors = (int)Math.Min(SectorsPerRead, (within + remaining + RawSectorSize - 1) / RawSectorSize);
-            var data = ReadRange(handle, lba, sectors, disc.LeadOutLba, options.SecureMode, options.UseC2, track.Number, stats);
-            var take = (int)Math.Min(remaining, data.Length - within);
-            output.Write(data, within, take);
-            cursor += take;
-            remaining -= take;
-            if (sinceReport.Elapsed >= ProgressInterval || remaining == 0)
-            {
-                progress?.Report(new RipProgress(Math.Max(index, 1), count, (totalBytes - remaining) * 100d / totalBytes, $"{label} {name}"));
-                sinceReport.Restart();
-            }
-        }
-        output.Flush(true);
-    }
-
-    /// <summary>Reads a sector range; sectors outside the audio area (offset overreach) are returned as silence.</summary>
-    private static byte[] ReadRange(SafeFileHandle handle, int lba, int sectors, int leadOut, bool secure, bool useC2, int trackNumber, RipStats stats)
+    /// <summary>Reads a sector range; sectors outside the audio area are returned as silence.</summary>
+    private static byte[] ReadClamped(SafeFileHandle handle, int lba, int sectors, int leadOut)
     {
         var result = new byte[sectors * RawSectorSize];
         var first = Math.Max(lba, 0);
         var end = Math.Min(lba + sectors, leadOut);
         if (end <= first) return result;
-        var data = secure ? ReadSecure(handle, first, end - first, leadOut, useC2, trackNumber, stats) : ReadSectors(handle, first, end - first);
+        var data = ReadSectors(handle, first, end - first);
         Buffer.BlockCopy(data, 0, result, (first - lba) * RawSectorSize, data.Length);
         return result;
     }
 
-    private static byte[] ReadSecure(SafeFileHandle handle, int lba, int sectors, int leadOut, bool useC2, int trackNumber, RipStats stats)
+    /// <summary>Connects the track reader to a real drive.</summary>
+    private sealed class DriveSectorSource : ISectorSource
     {
-        // C2 fast path: if the drive reports no C2 errors, accept the single read.
-        if (useC2 && stats.C2Available != false)
+        private readonly SafeFileHandle _handle;
+        private readonly int _leadOut;
+
+        public DriveSectorSource(SafeFileHandle handle, int leadOut)
         {
-            var withC2 = TryReadSectorsWithC2(handle, lba, sectors, out var c2ErrorSectors);
-            if (withC2 is null)
-            {
-                stats.C2Available = false;
-            }
-            else
-            {
-                stats.C2Available = true;
-                if (c2ErrorSectors == 0) return withC2;
-                stats.C2ErrorBlocks++;
-            }
+            _handle = handle;
+            _leadOut = leadOut;
         }
 
-        var firstRead = ReadSectors(handle, lba, sectors);
-        BustCache(handle, lba, leadOut);
-        var secondRead = ReadSectors(handle, lba, sectors);
-        if (firstRead.AsSpan().SequenceEqual(secondRead)) return firstRead;
+        public byte[] Read(int lba, int sectors) => CdDriveService.ReadSectors(_handle, lba, sectors);
 
-        stats.RereadBlocks++;
-        var seen = new Dictionary<string, (byte[] Data, int Count)>();
-        void Record(byte[] data)
-        {
-            var key = Convert.ToBase64String(SHA256.HashData(data));
-            seen[key] = seen.TryGetValue(key, out var existing) ? (existing.Data, existing.Count + 1) : (data, 1);
-        }
-        Record(firstRead);
-        Record(secondRead);
-        for (var attempt = 0; attempt < MaxSecureRereads; attempt++)
-        {
-            BustCache(handle, lba, leadOut);
-            Record(ReadSectors(handle, lba, sectors));
-            var best = seen.Values.MaxBy(v => v.Count);
-            if (best.Count >= 2) return best.Data;
-        }
+        public byte[] ReadQuick(int lba) => CdDriveService.ReadSectors(_handle, lba, 1, attempts: 2, pauseBetween: false);
 
-        stats.SuspectSectorsByTrack[trackNumber] = stats.SuspectSectorsByTrack.GetValueOrDefault(trackNumber) + sectors;
-        return seen.Values.MaxBy(v => v.Count).Data;
+        public byte[]? ReadWithC2(int lba, int sectors, out int errorSectors) => CdDriveService.TryReadSectorsWithC2(_handle, lba, sectors, out errorSectors);
+
+        public void BustCache(int lba) => CdDriveService.BustCache(_handle, lba, _leadOut);
     }
 
     /// <summary>Best effort: read a distant area so the next read comes from the disc rather than the drive's cache.</summary>
@@ -392,17 +348,17 @@ public sealed class CdDriveService
         catch (Win32Exception) { }
     }
 
-    private static byte[] ReadSectors(SafeFileHandle handle, int lba, int sectors)
+    private static byte[] ReadSectors(SafeFileHandle handle, int lba, int sectors, int attempts = 2, bool pauseBetween = true)
     {
         var input = new byte[16];
         BitConverter.GetBytes((long)lba * CookedSectorSize).CopyTo(input, 0);
         BitConverter.GetBytes(sectors).CopyTo(input, 8);
         BitConverter.GetBytes(CddaTrackMode).CopyTo(input, 12);
         var data = new byte[sectors * RawSectorSize];
-        for (var attempt = 1; attempt <= 4; attempt++)
+        for (var attempt = 1; attempt <= attempts; attempt++)
         {
             if (DeviceIoControl(handle, IoctlCdromRawRead, input, input.Length, data, data.Length, out var returned, IntPtr.Zero) && returned == data.Length) return data;
-            Thread.Sleep(100 * attempt);
+            if (pauseBetween && attempt < attempts) Thread.Sleep(100 * attempt);
         }
         throw new Win32Exception(Marshal.GetLastWin32Error(), $"The drive could not read audio sectors at LBA {lba}. Clean the disc and retry.");
     }
